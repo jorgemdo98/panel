@@ -556,7 +556,7 @@ button{cursor:pointer}
       <div class="aj-botones">
         <button class="btn btn-sec" type="button" id="btnDescargar">Descargar copia</button>
         <button class="btn btn-sec" type="button" id="btnCopiar" hidden>Copiar copia</button>
-        <label class="btn btn-sec" for="fileRestaurar" id="lblRestaurar">Restaurar copia</label>
+        <label class="btn btn-sec" for="fileRestaurar" id="lblRestaurar">Restaurar o importar</label>
         <input type="file" id="fileRestaurar" class="oculto" accept=".json,application/json">
       </div>
       <details id="detPegar">
@@ -704,7 +704,8 @@ const nombreCat=x=>x.tipo==='ingreso'?(CATS_ING[x.cat]||'Ingreso'):(CATS[x.cat]?
 
 /* ---------- Datos ---------- */
 let state, T=hoy(), selY=T.y, selM=T.m, filtro='todos';
-function nuevoEstado(modo){return {version:1,modo:modo,ajustes:{nombre:''},movs:[],fijos:[]};}
+const ahora=()=>Date.now();
+function nuevoEstado(modo){return {version:2,modo:modo,corte:0,ajustes:{nombre:''},movs:[],fijos:[],borrados:{}};}
 function aplicarPayload(p){
   const s=p&&p.estado;
   if(s && s.modo==='real' && Array.isArray(s.movs) && Array.isArray(s.fijos)){
@@ -714,16 +715,70 @@ function aplicarPayload(p){
     state.ajustes=(s&&s.ajustes)||{nombre:''};
     if(s && s.actualizado) state.actualizado=s.actualizado;
   }
+  state.borrados=(s&&s.borrados&&typeof s.borrados==='object')?s.borrados:{};
+  state.corte=(s&&+s.corte)||0;
   if(p && p.gh && p.gh.token) gh=p.gh;
 }
-function textoEstado(){
-  return state.modo==='real'?JSON.stringify(state):JSON.stringify({version:1,modo:'ejemplo',ajustes:state.ajustes,actualizado:state.actualizado});
+/* Lo que se guarda: en modo ejemplo, nada de los movimientos inventados */
+function persistido(){
+  const base={version:2,modo:state.modo==='real'?'real':'ejemplo',corte:+state.corte||0,ajustes:state.ajustes||{nombre:''},borrados:state.borrados||{},actualizado:state.actualizado};
+  base.movs=state.modo==='real'?state.movs:[]; base.fijos=state.modo==='real'?state.fijos:[];
+  return base;
 }
+function textoEstado(){return JSON.stringify(persistido());}
 const payload=()=>({estado:JSON.parse(textoEstado()),gh:gh});
 function guardar(){
-  state.actualizado=Date.now();
+  state.actualizado=ahora();
   persistir(true);
   return true;
+}
+const tocar=x=>{if(x) x.mod=ahora(); return x;};
+function borrarId(id){(state.borrados||(state.borrados={}))[id]=ahora();}
+
+/* ---------- Fusión entre dispositivos ----------
+   No gana «el último que guarda»: se juntan los dos lados. Cada movimiento y fijo lleva la hora de
+   su último cambio (mod); al borrar queda una marca en «borrados». «corte» se pone al restaurar una
+   copia, importar un extracto o borrar todo: lo anterior a esa hora que no esté en el lado que la
+   puso deja de valer (así un móvil con datos viejos no resucita lo que ya se quitó). */
+function fusionar(a,b){
+  const ca=+a.corte||0, cb=+b.corte||0, C=Math.max(ca,cb), autor=ca>=cb?a:b;
+  const bor=Object.assign({},a.borrados||{});
+  Object.keys(b.borrados||{}).forEach(k=>{if(!(bor[k]>=b.borrados[k])) bor[k]=b.borrados[k];});
+  const delAutor=new Set([].concat(autor.movs||[],autor.fijos||[]).map(x=>x&&x.id));
+  const vivo=x=>!(bor[x.id]>=(+x.mod||0));
+  const unir=(xa,xb,mezcla)=>{
+    const m=new Map();
+    [].concat(xa||[],xb||[]).forEach(x=>{
+      if(!x||!x.id) return;
+      const p=m.get(x.id);
+      if(!p){m.set(x.id,x);return;}
+      const g=(+x.mod||0)>(+p.mod||0)?x:p, o=g===x?p:x;
+      m.set(x.id,mezcla?mezcla(g,o):g);
+    });
+    return [...m.values()].filter(x=>vivo(x)&&((+x.mod||0)>=C||delAutor.has(x.id)));
+  };
+  const fijos=unir(a.fijos,b.fijos,(g,o)=>Object.assign({},g,{omitidos:[...new Set([].concat(g.omitidos||[],o.omitidos||[]))]}));
+  let movs=unir(a.movs,b.movs);
+  // Un mismo fijo apuntado en dos dispositivos el mismo mes: se queda uno
+  const grupos={};
+  movs.forEach(x=>{if(x.fijoId){const k=x.fijoId+'|'+String(x.fecha).slice(0,7);(grupos[k]=grupos[k]||[]).push(x);}});
+  Object.keys(grupos).forEach(k=>{
+    const g=grupos[k]; if(g.length<2) return;
+    g.sort((x,y)=>((+y.mod||0)-(+x.mod||0))||(x.id<y.id?-1:1));
+    g.slice(1).forEach(x=>{bor[x.id]=Math.max(bor[x.id]||0,+x.mod||0);});
+  });
+  movs=movs.filter(vivo);
+  const aja=a.ajustes||{nombre:''}, ajb=b.ajustes||{nombre:''};
+  const modo=ca!==cb?(autor.modo==='real'?'real':'ejemplo'):((a.modo==='real'||b.modo==='real')?'real':'ejemplo');
+  return {version:2,modo:modo,corte:C,ajustes:(+ajb.mod||0)>(+aja.mod||0)?ajb:aja,
+    movs:modo==='real'?movs:[],fijos:modo==='real'?fijos:[],borrados:bor,
+    actualizado:Math.max(+a.actualizado||0,+b.actualizado||0)};
+}
+/* Huella para saber si dos estados son iguales (sin contar la hora de guardado) */
+function firma(e){
+  const ord=l=>(l||[]).slice().sort((x,y)=>x.id<y.id?-1:x.id>y.id?1:0);
+  const bor={}; Object.keys(e.borrados||{}).sort().forEach(k=>{bor[k]=e.borrados[k];});
+  return JSON.stringify([e.modo,+e.corte||0,e.ajustes||{},ord(e.movs),ord(e.fijos),bor]);
 }
 
 /* ---------- Cifrado ----------
@@ -839,13 +894,9 @@ function cambioDeClave(env){
   try{sessionStorage.setItem(SS_AVISO,'La contraseña se ha cambiado desde otro dispositivo. Entra con la nueva.')}catch(e){}
   location.reload();
 }
-async function adoptar(env){
-  let p; try{p=await descifrar(env,clave);}catch(e){return false;}
-  aplicarPayload(p);
-  ultimoEnv=env; lsSet(LS_CIF,JSON.stringify(env)); subirPendiente=false;
-  if(aplicarFijos()) guardar();
+function aplicarFusion(fus){
+  aplicarPayload({estado:fus});
   render(); aviso('Actualizado con los cambios de otro dispositivo');
-  return true;
 }
 function programarSubida(){
   if(!gh) return;
@@ -853,21 +904,30 @@ function programarSubida(){
   subirT=setTimeout(()=>enCola(ghSubir),2500);
 }
 function vaciarYa(){clearTimeout(subirT);return guardando.then(()=>gh?enCola(ghSubir):null);}
+/* Lee lo que hay en GitHub, lo junta con lo de aquí y sube el resultado solo si cambia algo.
+   forzar=true (cambio de contraseña, sustituir al conectar): sube lo de aquí sin juntar. */
 async function ghSubir(forzar){
-  if(!gh||!subirPendiente||!ultimoEnv) return;
+  if(!gh||!subirPendiente) return;
   subirPendiente=false; estadoSync('subiendo');
   try{
+    await guardando;
     for(let intento=0;intento<3;intento++){
-      if(ghSha===undefined){
-        const l=await ghLeerArchivo(ARCHIVO,RAMA); ghSha=l.sha;
-        if(l.env&&forzar!==true){
-          if(l.env.salt!==b64(sal)) return cambioDeClave(l.env);
-          if((+l.env.actualizado||0)>(+ultimoEnv.actualizado||0)){await adoptar(l.env);estadoSync('ok');return;}
+      const l=await ghLeerArchivo(ARCHIVO,RAMA); ghSha=l.sha;
+      let fus=persistido(), remoto=null;
+      if(l.env&&forzar!==true){
+        if(l.env.salt!==b64(sal)) return cambioDeClave(l.env);
+        let p; try{p=await descifrar(l.env,clave);}catch(e){throw new Error('no se pueden leer los datos guardados en GitHub');}
+        remoto=p&&p.estado;
+        if(remoto){
+          const local=fus; fus=fusionar(local,remoto);
+          if(firma(fus)!==firma(local)){aplicarFusion(fus);await persistir(false);}
+          if(firma(fus)===firma(remoto)){estadoSync('ok');return;}
         }
       }
-      const r=await ghEscribir(ARCHIVO,ultimoEnv,ghSha,RAMA,'Datos '+new Date().toISOString().slice(0,16).replace('T',' '));
-      if(r.status===409||r.status===422){ghSha=undefined;continue;}
-      if(r.status===404&&intento===0){await crearRama();ghSha=undefined;continue;}
+      const env=await cifrar({estado:fus,gh:gh});
+      const r=await ghEscribir(ARCHIVO,env,ghSha,RAMA,'Datos '+new Date().toISOString().slice(0,16).replace('T',' '));
+      if(r.status===409||r.status===422) continue;
+      if(r.status===404&&intento===0){await crearRama();continue;}
       if(!r.ok) throw new Error(errorGh(r.status));
       const j=await r.json(); ghSha=j.content&&j.content.sha; estadoSync('ok'); return;
     }
@@ -876,18 +936,8 @@ async function ghSubir(forzar){
 }
 function sincronizar(){
   if(!gh) return Promise.resolve();
-  return enCola(async()=>{
-    estadoSync('subiendo');
-    let l; try{l=await ghLeerArchivo(ARCHIVO,RAMA);}catch(e){estadoSync('error',errTxt(e));return;}
-    ghSha=l.sha;
-    if(l.env){
-      if(l.env.salt!==b64(sal)) return cambioDeClave(l.env);
-      const remoto=+l.env.actualizado||0, local=+state.actualizado||0;
-      if(remoto>local){await adoptar(l.env);estadoSync('ok');return;}
-      if(remoto===local&&!subirPendiente){estadoSync('ok');return;}
-    }
-    subirPendiente=true; await guardando; await ghSubir();
-  });
+  subirPendiente=true;
+  return enCola(()=>ghSubir());
 }
 function estadoSync(e,msg){syncInfo.e=e;if(e==='ok')syncInfo.hora=new Date();syncInfo.msg=msg||'';pintarSync();}
 function pintarSync(){
@@ -916,7 +966,7 @@ function aplicarFijos(){
         const fecha=iso(y,m,Math.min(f.dia,diasMes(y,m)));
         if(fecha>f.desde && fecha<=t.iso && (f.omitidos||[]).indexOf(k)<0 &&
            !state.movs.some(x=>x.fijoId===f.id && x.fecha.slice(0,7)===k)){
-          state.movs.push({id:uid(),fecha:fecha,tipo:f.tipo||'gasto',concepto:f.concepto,importe:f.importe,cat:f.cat,grupo:f.tipo==='ingreso'?null:f.grupo,medias:!!f.medias,miPct:f.miPct,fijoId:f.id});
+          state.movs.push({id:uid(),fecha:fecha,tipo:f.tipo||'gasto',concepto:f.concepto,importe:f.importe,cat:f.cat,grupo:f.tipo==='ingreso'?null:f.grupo,medias:!!f.medias,miPct:f.miPct,fijoId:f.id,mod:ahora()});
           n++;
         }
       }
@@ -1406,16 +1456,16 @@ function guardarHoja(ev){
     const f=state.fijos.find(x=>x.id===ctx.id); if(!f) return cerrarCapa();
     const dia=Math.round(+$('#fDia').value);
     if(!(dia>=1&&dia<=31)) return errorHoja('El día del mes tiene que estar entre 1 y 31.');
-    Object.assign(f,{tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,dia:dia,frecuencia:frecuencia,sub:sub});
+    Object.assign(f,{tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,dia:dia,frecuencia:frecuencia,sub:sub,mod:ahora()});
     aplicarFijos();
   }else{
     const fecha=$('#fFecha').value;
     if(!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return errorHoja('Elige una fecha.');
     let mov;
-    if(ctx.modo==='mov'){mov=state.movs.find(x=>x.id===ctx.id);if(!mov) return cerrarCapa();Object.assign(mov,{fecha:fecha,tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct});}
-    else{mov={id:uid(),fecha:fecha,tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct};state.movs.push(mov);msg=esIng?(cat==='nomina'?'Nómina guardada':'Ingreso añadido'):esDev?'Devolución apuntada':'Gasto añadido';}
+    if(ctx.modo==='mov'){mov=state.movs.find(x=>x.id===ctx.id);if(!mov) return cerrarCapa();Object.assign(mov,{fecha:fecha,tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,mod:ahora()});}
+    else{mov={id:uid(),fecha:fecha,tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,mod:ahora()};state.movs.push(mov);msg=esIng?(cat==='nomina'?'Nómina guardada':'Ingreso añadido'):esDev?'Devolución apuntada':'Gasto añadido';}
     if($('#fRepetir').checked&&!esDev&&!mov.fijoId){
-      const f={id:uid(),tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,dia:+fecha.slice(8,10),frecuencia:frecuencia,mesAnual:+fecha.slice(5,7)-1,activo:true,desde:fecha,sub:sub,omitidos:[]};
+      const f={id:uid(),tipo:tipo,concepto:concepto,importe:importe,cat:cat,grupo:grupo,medias:medias,miPct:miPct,dia:+fecha.slice(8,10),frecuencia:frecuencia,mesAnual:+fecha.slice(5,7)-1,activo:true,desde:fecha,sub:sub,omitidos:[],mod:ahora()};
       state.fijos.push(f); mov.fijoId=f.id; aplicarFijos();
       msg=frecuencia==='anual'?'Guardado: se apuntará solo cada año':'Guardado: se apuntará solo cada mes';
     }
@@ -1429,14 +1479,14 @@ async function borrarDesdeHoja(){
     const f=state.fijos.find(x=>x.id===ctx.id); if(!f) return;
     const ok=await confirmar('¿Eliminar «'+f.concepto+'»?','Dejará de apuntarse solo. Lo que ya está apuntado se queda como está.','Eliminar');
     if(!ok) return;
-    state.fijos=state.fijos.filter(x=>x.id!==f.id); state.movs.forEach(x=>{if(x.fijoId===f.id) delete x.fijoId;});
+    state.fijos=state.fijos.filter(x=>x.id!==f.id); borrarId(f.id); state.movs.forEach(x=>{if(x.fijoId===f.id){delete x.fijoId;tocar(x);}});
     guardar(); render(); avisoGuardado('Fijo eliminado');
   }else{
     const x=state.movs.find(m=>m.id===ctx.id); if(!x) return;
     const ok=await confirmar('¿Eliminar este movimiento?',x.concepto+' · '+eur(x.importe)+' · '+cap(fmtLargo.format(fechaDe(x.fecha))),'Eliminar');
     if(!ok) return;
-    if(x.fijoId){const f=state.fijos.find(ff=>ff.id===x.fijoId);if(f){f.omitidos=f.omitidos||[];f.omitidos.push(x.fecha.slice(0,7));}}
-    state.movs=state.movs.filter(m=>m.id!==x.id);
+    if(x.fijoId){const f=state.fijos.find(ff=>ff.id===x.fijoId);if(f){f.omitidos=f.omitidos||[];f.omitidos.push(x.fecha.slice(0,7));tocar(f);}}
+    state.movs=state.movs.filter(m=>m.id!==x.id); borrarId(x.id);
     guardar(); render(); avisoGuardado('Movimiento eliminado');
   }
 }
@@ -1475,11 +1525,44 @@ function copiarCopia(){
 function mostrarTextoCopia(t){const d=$('#detPegar');d.open=true;const a=$('#txtPegar');a.value=t;a.focus();a.select();aviso('Selecciona el texto y cópialo');}
 async function restaurarTexto(txt){
   let d; try{d=JSON.parse(txt)}catch(e){return aviso('Ese archivo no es una copia del panel');}
+  if(d&&d.tipo==='importacion'&&Array.isArray(d.movs)) return importar(d);
   if(!d||!Array.isArray(d.movs)||!Array.isArray(d.fijos)) return aviso('Ese archivo no es una copia del panel');
-  const ok=await confirmar('¿Restaurar esta copia?','Tiene '+d.movs.length+' movimientos y '+d.fijos.length+' fijos. Sustituirá lo que tienes ahora.','Restaurar');
+  const ok=await confirmar('¿Restaurar esta copia?','Tiene '+d.movs.length+' movimientos y '+d.fijos.length+' fijos. Sustituirá lo que tienes ahora, también en tus otros dispositivos.','Restaurar');
   if(!ok) return;
-  state={version:1,modo:'real',ajustes:d.ajustes||{nombre:''},movs:d.movs,fijos:d.fijos};
+  const t=ahora(), marca=x=>Object.assign({},x,{mod:t});
+  state={version:2,modo:'real',corte:t,ajustes:Object.assign({},d.ajustes||{nombre:''},{mod:t}),movs:d.movs.map(marca),fijos:d.fijos.map(marca),borrados:state.borrados||{}};
   aplicarFijos(); guardar(); selY=T.y; selM=T.m; render(); aviso('Copia restaurada');
+}
+/* Añade movimientos sueltos (por ejemplo, de un extracto del banco) sin tocar los que ya hay.
+   Se salta los que ya estén: mismo tipo e importe con 4 días de margen. */
+async function importar(d){
+  const tipos=['gasto','ingreso','devolucion'];
+  const lista=d.movs.filter(x=>x&&/^\d{4}-\d{2}-\d{2}$/.test(x.fecha)&&+x.importe>0&&tipos.indexOf(x.tipo)>-1);
+  if(!lista.length) return aviso('Ese archivo no tiene movimientos que importar');
+  const actuales=state.modo==='real'?state.movs:[], usados=new Set(), nuevos=[], repes=[];
+  const dias=(a,b)=>Math.abs(fechaDe(a)-fechaDe(b))/864e5;
+  lista.forEach(x=>{
+    const m=actuales.find(y=>!usados.has(y.id)&&y.tipo===x.tipo&&Math.abs(y.importe-x.importe)<0.005&&dias(y.fecha,x.fecha)<=4);
+    if(m){usados.add(m.id);repes.push(x);}else nuevos.push(x);
+  });
+  if(!nuevos.length) return aviso('Ya tenías todos esos movimientos');
+  const pl=(n,u,v)=>n+' '+(n===1?u:v);
+  const txt='Se '+(nuevos.length===1?'añade ':'añaden ')+pl(nuevos.length,'movimiento','movimientos')+(repes.length?' y se '+(repes.length===1?'salta ':'saltan ')+pl(repes.length,'que ya tenías','que ya tenías')+' ('+repes.map(x=>eur(x.importe)).join(', ')+')':'')+'.'+
+    (state.modo!=='real'?' Se quitan los datos de ejemplo.':'')+(d.corte===true?' Lo que ves ahora queda como la versión buena para tus otros dispositivos.':'');
+  const ok=await confirmar('¿Importar '+(d.origen||'movimientos')+'?',txt,'Importar');
+  if(!ok) return;
+  if(state.modo!=='real'){const aj=state.ajustes,bo=state.borrados,co=state.corte;state=nuevoEstado('real');state.ajustes=aj||{nombre:''};state.borrados=bo||{};state.corte=co||0;}
+  const t=ahora();
+  nuevos.forEach(x=>{
+    const ing=x.tipo==='ingreso', cat=ing?(CATS_ING[x.cat]?x.cat:'otros_ing'):(CATS[x.cat]?x.cat:'otros');
+    const medias=x.tipo==='gasto'&&!!x.medias, pct=+x.miPct;
+    state.movs.push({id:uid(),fecha:x.fecha,tipo:x.tipo,concepto:String(x.concepto||'').trim().slice(0,60)||(ing?CATS_ING[cat]:CATS[cat].n),
+      importe:round2(+x.importe),cat:cat,grupo:ing?null:(GRUPOS[x.grupo]?x.grupo:CATS[cat].g),medias:medias,miPct:medias?(pct>0&&pct<100?pct:50):undefined,mod:t});
+  });
+  if(d.corte===true) state.corte=t;
+  const ult=nuevos.map(x=>x.fecha).sort().pop();
+  selY=+ult.slice(0,4); selM=+ult.slice(5,7)-1; if(selY>T.y||(selY===T.y&&selM>T.m)){selY=T.y;selM=T.m;}
+  guardar(); render(); aviso(nuevos.length+' movimientos importados');
 }
 
 /* ---------- Ojo: ocultar cantidades ---------- */
@@ -1509,6 +1592,7 @@ async function cambiarPass(){
   try{
     await guardando;
     try{await descifrar(ultimoEnv,await derivar(a,sal,iter));}catch(e){return err('La contraseña actual no es correcta.');}
+    if(gh) await sincronizar();
     const s=crypto.getRandomValues(new Uint8Array(16)), k=await derivar(n,s,ITER);
     clave=k; sal=s; iter=ITER;
     await persistir(false);
@@ -1593,19 +1677,19 @@ function init(){
     if(k==='mango'&&tipoSel()==='gasto'&&ctx.modo==='nuevo'){$('#fMedias').checked=true;ponPct(50);}if(k==='suscripciones'&&!$('#campoRepetir').hidden&&ctx.modo==='nuevo'){$('#fSub').checked=true;}actualizarHoja();});
   ['#fImporte','#fFecha','#fMedias','#fRepetir','#frMes','#frAnio','#r50','#r60','#r40','#rOtra','#fPct'].forEach(s=>{$(s).addEventListener('input',actualizarHoja);$(s).addEventListener('change',actualizarHoja);});
   $('#btnBorrar').addEventListener('click',borrarDesdeHoja);
-  $('#btnPausar').addEventListener('click',()=>{const f=state.fijos.find(x=>x.id===ctx.id);if(!f)return;f.activo=!f.activo;if(f.activo){f.desde=T.iso>f.desde?T.iso:f.desde;aplicarFijos();}guardar();cerrarCapa();render();avisoGuardado(f.activo?'Fijo reanudado':'Fijo en pausa: no se apuntará');});
+  $('#btnPausar').addEventListener('click',()=>{const f=state.fijos.find(x=>x.id===ctx.id);if(!f)return;f.activo=!f.activo;tocar(f);if(f.activo){f.desde=T.iso>f.desde?T.iso:f.desde;aplicarFijos();}guardar();cerrarCapa();render();avisoGuardado(f.activo?'Fijo reanudado':'Fijo en pausa: no se apuntará');});
   // ejemplo -> datos reales
   $('#btnEmpezar').addEventListener('click',async()=>{
     const ok=await confirmar('¿Empezar con tus datos?','Se quitan los datos de ejemplo y empiezas desde cero. Lo primero será apuntar tu nómina de este mes.','Empezar');
     if(!ok) return;
-    const nom=state.ajustes.nombre; state=nuevoEstado('real'); state.ajustes.nombre=nom||'';
+    const aj=state.ajustes, bo=state.borrados, co=state.corte; state=nuevoEstado('real'); state.ajustes=aj||{nombre:''}; state.borrados=bo||{}; state.corte=co||0;
     selY=T.y; selM=T.m; guardar(); render();
     abrirHoja({modo:'nuevo'},{tipo:'ingreso',cat:'nomina',concepto:'Nómina'});
   });
   // ajustes
   const abrirAjustes=()=>{prepararAjustes();abrirCapa('#capaAjustes');};
   $('#btnAjustes').addEventListener('click',abrirAjustes); $('#btnAjustes2').addEventListener('click',abrirAjustes);
-  $('#aNombre').addEventListener('input',()=>{state.ajustes.nombre=$('#aNombre').value.trim();guardar();renderSaludo();});
+  $('#aNombre').addEventListener('input',()=>{state.ajustes.nombre=$('#aNombre').value.trim();state.ajustes.mod=ahora();guardar();renderSaludo();});
   $('#btnDescargar').addEventListener('click',descargarCopia);
   $('#btnCopiar').addEventListener('click',copiarCopia);
   $('#fileRestaurar').addEventListener('change',e=>{const f=e.target.files&&e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>restaurarTexto(String(r.result));r.readAsText(f);e.target.value='';});
@@ -1613,7 +1697,7 @@ function init(){
   $('#btnReset').addEventListener('click',async()=>{
     const ok=await confirmar('¿Borrar todos tus datos?','Se borran tus movimientos y fijos, también de GitHub. No se puede deshacer, salvo que tengas una copia descargada.','Borrar');
     if(!ok) return;
-    const nom=state.ajustes.nombre; state=generarEjemplo(); state.ajustes.nombre=nom||''; aplicarFijos(); guardar();
+    const aj=state.ajustes, bo=state.borrados; state=generarEjemplo(); state.ajustes=aj||{nombre:''}; state.borrados=bo||{}; state.corte=ahora(); aplicarFijos(); guardar();
     selY=T.y; selM=T.m; render(); aviso('Datos borrados. Vuelves a ver el ejemplo.');
   });
   $('#btnGhConectar').addEventListener('click',conectarGh);
@@ -1632,7 +1716,7 @@ function init(){
   let rT=0, ancho=window.innerWidth;
   window.addEventListener('resize',()=>{clearTimeout(rT);rT=setTimeout(()=>{if(window.innerWidth===ancho)return;ancho=window.innerWidth;const c=calc(selY,selM);renderRitmo(c);renderHist();},120);});
   // cada minuto: saludo; si cambia el día, se recalcula todo
-  setInterval(()=>{const n=hoy();if(n.iso!==T.iso){const eraActual=esActual();if(state.modo==='ejemplo'){state=Object.assign(generarEjemplo(),{ajustes:state.ajustes});}aplicarFijos();guardar();if(eraActual){selY=n.y;selM=n.m;}render();}else renderSaludo();},60000);
+  setInterval(()=>{const n=hoy();if(n.iso!==T.iso){const eraActual=esActual();if(state.modo==='ejemplo'){state=Object.assign(generarEjemplo(),{ajustes:state.ajustes,borrados:state.borrados,corte:state.corte});}aplicarFijos();guardar();if(eraActual){selY=n.y;selM=n.m;}render();}else renderSaludo();},60000);
   // segundo plano: guarda en GitHub y, si pasa mucho rato, bloquea
   let ocultoDesde=0;
   document.addEventListener('visibilitychange',()=>{
@@ -1713,12 +1797,13 @@ async function enviarAcceso(ev){
 }
 function iniciarPanel(pl){
   aplicarPayload(pl);
-  const nuevos=aplicarFijos();
   $('#acceso').hidden=true; $('#app').hidden=false; $('#fab').hidden=false;
   if(!panelListo){init();panelListo=true;}
   aplicarPrivado(); render(); pintarSync();
-  if(nuevos) guardar(); else persistir(false);
-  guardando.then(()=>{if(gh) sincronizar();});
+  persistir(false);
+  // Primero se traen y juntan los cambios de otros dispositivos; solo después se apuntan los fijos
+  const fijos=()=>{if(aplicarFijos()){guardar();render();}};
+  if(gh) sincronizar().then(fijos); else fijos();
 }
 function initAcceso(){
   $('#formAcceso').addEventListener('submit',enviarAcceso);
